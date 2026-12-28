@@ -5,19 +5,20 @@ use std::f32::consts::PI;
 use bevy::{
     asset::RenderAssetUsages,
     color::palettes::css::GRAY,
-    ecs::world::DeferredWorld,
     image::TextureFormatPixelInfo,
     prelude::*,
     render::{
-        extract_resource::ExtractResource,
+        RenderApp,
+        extract_component::ExtractComponent,
         gpu_readback::{Readback, ReadbackComplete},
         render_resource::{AsBindGroup, Extent3d, TextureDimension, TextureFormat, TextureUsages},
     },
     shader::ShaderRef,
 };
+use bevy_compute_shader_trait::{ComputeComplete, ComputeNode, ComputeReady};
 use image::Rgba;
 
-use bevy_compute_readback::{ComputeShader, ComputeShaderPlugin, ReadbackLimit};
+use bevy_compute_shader_trait::{ComputeShader, ComputeShaderPlugin};
 use bevy_heightmap::{HeightMap, HeightMapPlugin, image::ImageBufferHeightMap};
 
 pub const SCALE: f32 = 1024.;
@@ -33,11 +34,7 @@ fn main() {
     app.add_plugins((
         DefaultPlugins,
         HeightMapPlugin,
-        ComputeShaderPlugin::<NoiseComputeShader> {
-            limit: ReadbackLimit::Finite(1),
-            remove_on_complete: false,
-            ..default()
-        },
+        ComputeShaderPlugin::<NoiseComputeShader>::default(),
     ))
     .insert_resource(ClearColor(Color::BLACK))
     .add_systems(Startup, setup)
@@ -48,23 +45,29 @@ fn setup(
     asset_server: Res<AssetServer>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut images: ResMut<Assets<Image>>,
     mut commands: Commands,
-    noise_shader: ResMut<NoiseComputeShader>,
 ) {
     let texture: Handle<Image> = asset_server.load("textures/uv.png");
-    commands.spawn((
-        Name::new("Terrain"),
-        Mesh3d(noise_shader.generated_mesh.clone()),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::WHITE,
-            base_color_texture: Some(texture),
-            ..default()
-        })),
-        Transform {
-            scale: Vec2::splat(SCALE).extend(HEIGHT),
-            ..default()
-        },
-    ));
+    let noise_shader = NoiseComputeShader::new(&mut images, &mut meshes);
+    commands
+        .spawn((
+            Name::new("Terrain"),
+            Mesh3d(noise_shader.mesh.clone()),
+            MeshMaterial3d(materials.add(StandardMaterial {
+                base_color: Color::WHITE,
+                base_color_texture: Some(texture),
+                ..default()
+            })),
+            Transform {
+                scale: Vec2::splat(SCALE).extend(HEIGHT),
+                ..default()
+            },
+            noise_shader,
+        ))
+        .observe(NoiseComputeShader::on_compute_ready)
+        .observe(NoiseComputeShader::on_compute_complete)
+        .observe(NoiseComputeShader::on_readback);
     commands.spawn((
         Name::new("Origin"),
         Mesh3d(meshes.add(Cuboid {
@@ -118,44 +121,28 @@ fn setup(
 }
 
 // This is the struct that will be passed to your shader
-#[derive(AsBindGroup, Resource, Clone, Debug, ExtractResource)]
+#[derive(AsBindGroup, Component, Clone, Debug, ExtractComponent)]
+#[extract_app(RenderApp)]
+#[extract_component_filter(Changed<Self>)]
+#[require(ComputeNode::<Self> { limit: 1, ..default() })]
 pub struct NoiseComputeShader {
     #[storage_texture(0, image_format=Rgba32Float, access=WriteOnly)]
     texture: Handle<Image>,
 
     // Mesh computed from the readback texture.
-    generated_mesh: Handle<Mesh>,
+    mesh: Handle<Mesh>,
 }
-impl ComputeShader for NoiseComputeShader {
-    fn compute_shader() -> ShaderRef {
-        "shaders/value_function_shader.wgsl".into()
+impl NoiseComputeShader {
+    pub fn image_size() -> UVec2 {
+        UVec2::new(1024, 1024)
     }
-    fn workgroup_size() -> UVec3 {
-        UVec3::new(1024, 1024, 1)
-    }
-    fn readback(&self) -> Option<Readback> {
-        Some(Readback::texture(self.texture.clone()))
-    }
-    fn on_readback(trigger: On<ReadbackComplete>, mut world: DeferredWorld) {
-        let size = Self::workgroup_size().xy();
-        let heightmap =
-            ImageBufferHeightMap::<Rgba<f32>, Vec<f32>>::from_bytes(size, &trigger.event().data);
-        let mesh_handle = world.resource::<Self>().generated_mesh.clone();
-        let mut meshes = world.resource_mut::<Assets<Mesh>>();
-        let Some(mut mesh) = meshes.get_mut(&mesh_handle) else {
-            return;
-        };
-        *mesh = heightmap.build_mesh(size);
-    }
-}
-impl FromWorld for NoiseComputeShader {
-    fn from_world(world: &mut World) -> Self {
-        let size = Self::workgroup_size();
+    pub fn new(images: &mut Assets<Image>, meshes: &mut Assets<Mesh>) -> Self {
+        let size = Self::image_size();
         let mut image = Image::new(
             Extent3d {
                 width: size.x,
                 height: size.y,
-                depth_or_array_layers: size.z,
+                depth_or_array_layers: 1,
             },
             TextureDimension::D2,
             vec![
@@ -169,8 +156,46 @@ impl FromWorld for NoiseComputeShader {
         );
         image.texture_descriptor.usage |= TextureUsages::COPY_SRC | TextureUsages::STORAGE_BINDING;
         Self {
-            texture: world.add_asset(image),
-            generated_mesh: world.add_asset(Cuboid::default()),
+            texture: images.add(image),
+            mesh: meshes.add(Cuboid::default()),
         }
+    }
+    fn on_compute_ready(
+        trigger: On<ComputeReady<Self>>,
+        shaders: Query<&Self>,
+        mut commands: Commands,
+    ) {
+        info!("on_compute_ready");
+        let shader = shaders.get(trigger.entity).unwrap();
+        commands
+            .entity(trigger.entity)
+            .insert(Readback::texture(shader.texture.clone()));
+    }
+    fn on_compute_complete(trigger: On<ComputeComplete<Self>>, mut commands: Commands) {
+        info!("on_compute_complete");
+        commands.entity(trigger.entity).remove::<Readback>();
+    }
+    fn on_readback(
+        trigger: On<ReadbackComplete>,
+        shaders: Query<&Self>,
+        mut meshes: ResMut<Assets<Mesh>>,
+    ) {
+        info!("on_readback");
+        let size = Self::image_size();
+        let heightmap =
+            ImageBufferHeightMap::<Rgba<f32>, Vec<f32>>::from_bytes(size, &trigger.event().data);
+        let mesh_handle = shaders.get(trigger.entity).unwrap().mesh.clone();
+        let Some(mut mesh) = meshes.get_mut(&mesh_handle) else {
+            return;
+        };
+        *mesh = heightmap.build_mesh(size);
+    }
+}
+impl ComputeShader for NoiseComputeShader {
+    fn compute_shader() -> ShaderRef {
+        "shaders/value_function_shader.wesl".into()
+    }
+    fn workgroup_count(&self) -> UVec3 {
+        Self::image_size().extend(1)
     }
 }

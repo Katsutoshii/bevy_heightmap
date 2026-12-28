@@ -1,31 +1,36 @@
-#import "shaders/perlin_noise_2d.wgsl"::{perlin_noise_2d};
-#import "shaders/bezier_curves_1d.wgsl"::{bezier_curve3};
+import super::perlin_noise_2d::perlin_noise_2d;
+import super::bezier_curves_1d::bezier_curve3;
 
 // Compute shader that populates a texture.
-@group(0) @binding(0) var texture: texture_storage_2d<rgba32float, write>;
+@group(0) @binding(0)
+var texture: texture_storage_2d<rgba32float, write>;
 
 fn smooth_step(t: f32) -> f32 {
-  return (
-    t * t * (3 - 2 * t)
-  );
+    return t * t * (3 - 2 * t);
 }
 
 fn smooth_step3(t: f32) -> f32 {
-  var t1 = t;
-  t1 = smooth_step(t1);
-  t1 = smooth_step(t1);
-  t1 = smooth_step(t1);
-  return t1;
+    var t1 = t;
+    t1 = smooth_step(t1);
+    t1 = smooth_step(t1);
+    t1 = smooth_step(t1);
+    return t1;
 }
 
 // Fractral brownian motion.
 fn fbm(xy: vec2<f32>) -> f32 {
-    var m2: mat2x2<f32> = mat2x2<f32>(vec2<f32>(0.8, 0.6), vec2<f32>(-0.6, 0.8));
+    var m2: mat2x2<f32> = mat2x2<f32>(
+            vec2<f32>(0.8, 0.6),
+            vec2<f32>(-0.6, 0.8),
+        );
     var p = xy;
     var f: f32 = 0.;
-    f = f + 0.5000 * perlin_noise_2d(p); p = m2 * p * 2.02;
-    f = f + 0.2500 * perlin_noise_2d(p); p = m2 * p * 2.03;
-    f = f + 0.1250 * perlin_noise_2d(p); p = m2 * p * 2.01;
+    f = f + 0.5000 * perlin_noise_2d(p);
+    p = m2 * p * 2.02;
+    f = f + 0.2500 * perlin_noise_2d(p);
+    p = m2 * p * 2.03;
+    f = f + 0.1250 * perlin_noise_2d(p);
+    p = m2 * p * 2.01;
     f = f + 0.0625 * perlin_noise_2d(p);
     return f / 0.9375;
 }
@@ -44,7 +49,7 @@ fn f(xy: vec2<f32>) -> vec4<f32> {
 
     let noise2_weight = 0.1;
     let noise2 = perlin_noise_2d(xy / (scale / 2.0)) * noise2_weight;
-    
+
     let noise3_weight = 0.1;
     let noise3 = perlin_noise_2d(xy / (scale / 4.0)) * noise3_weight;
 
